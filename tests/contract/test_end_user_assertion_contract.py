@@ -23,16 +23,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from tests.end_user_assertion_support import (  # noqa: F401 (fixtures)
+from tests.end_user_assertion_support import (
     GATEWAY_KEY,
     HEADER,
     assert_secret_absent,
-    auth,
     call,
     files_left,
-    logs,
-    store,
-    upload_dir,
 )
 
 GOOD = "assertion-good"
@@ -43,6 +39,9 @@ class GatewayState:
     def __init__(self):
         self.mode = "optional"
         self.requests = []
+        # (status, body) to answer every call with, as the gateway does for an
+        # organization-level refusal that no assertion can change.
+        self.refusal = None
 
 
 def _error(message, error_type, code):
@@ -62,6 +61,8 @@ def _handler_for(state: GatewayState):
                     "assertions": assertions,
                 }
             )
+            if state.refusal is not None:
+                return self._send(*state.refusal)
             if not assertions:
                 if state.mode == "required":
                     return self._send(
@@ -197,3 +198,53 @@ def test_duplicate_header_never_reaches_the_gateway(
     assert response.json()["detail"]["code"] == "invalid_end_user_assertion"
     assert gateway.requests == []
     assert_secret_absent(response, logs, GOOD, STALE)
+
+
+# Organization-level refusals, with the gateway's exact bodies (secure-ai-provider
+# tenant/embedding_resolver.py _refusal_error, branch v2). Secure LLM needs the
+# code to say "document search isn't enabled for this organization" rather than
+# "the AI gateway couldn't be reached".
+ORGANIZATION_REFUSALS = [
+    pytest.param(
+        403,
+        _error(
+            "Document search isn't enabled for this organization.",
+            "permission_error",
+            "embedding_not_enabled",
+        ),
+        id="embedding-not-enabled",
+    ),
+    pytest.param(
+        400,
+        {
+            "error": {
+                "message": "The organization's embedding model is cohere/embed-v4.",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "embedding_model_mismatch",
+                "expected_model": "cohere/embed-v4",
+            }
+        },
+        id="embedding-model-mismatch",
+    ),
+]
+
+
+@pytest.mark.parametrize("route", ["/query", "/embed"])
+@pytest.mark.parametrize("status_code, body", ORGANIZATION_REFUSALS)
+def test_organization_refusal_keeps_status_and_code_over_http(
+    route, status_code, body, auth, upload_dir, gateway, store, logs
+):
+    gateway.refusal = (status_code, body)
+
+    response = call(route, auth, upload_dir, [(HEADER, GOOD)])
+
+    assert response.status_code == status_code, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == body["error"]["code"]
+    assert detail["type"] == body["error"]["type"]
+    assert body["error"]["message"] not in response.text
+    assert [r["assertions"] for r in gateway.requests] == [[GOOD]]
+    assert store.added == []
+    assert files_left(upload_dir) == []
+    assert_secret_absent(response, logs, GOOD)
