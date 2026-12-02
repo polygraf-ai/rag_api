@@ -166,6 +166,31 @@ def test_root_handler_has_the_redacting_filter():
     assert any(isinstance(f, EndUserAssertionRedactingFilter) for f in handler.filters)
 
 
+@pytest.mark.parametrize(
+    "message, args",
+    [
+        pytest.param("gateway said %s", (f"{END_USER_ASSERTION_HEADER}: {MARKER}",), id="header-in-args"),
+        pytest.param(f"request headers {{'x-polygraf-end-user-assertion': '{MARKER}'}}", (), id="header-dict"),
+        pytest.param("body: %s", ({"error": {"message": f"bad {JWS_MARKER}"}},), id="jws-in-gateway-body"),
+    ],
+)
+def test_production_log_handler_output_never_contains_the_assertion(message, args):
+    """What actually reaches stderr through app.config's root handler."""
+    from app.config import handler
+
+    stream = io.StringIO()
+    previous = handler.setStream(stream)
+    try:
+        logging.getLogger("app.routes.document_routes").warning(message, *args)
+    finally:
+        handler.setStream(previous)
+
+    output = stream.getvalue()
+    assert "[redacted]" in output
+    assert MARKER not in output
+    assert JWS_MARKER not in output
+
+
 # --- 422 handler -----------------------------------------------------------
 
 

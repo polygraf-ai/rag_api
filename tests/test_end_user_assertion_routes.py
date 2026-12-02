@@ -8,20 +8,17 @@ import json
 
 import httpx
 import pytest
+from langchain_core.documents import Document
 
 from app.routes import document_routes
-from tests.end_user_assertion_support import (  # noqa: F401 (fixtures)
+from tests.end_user_assertion_support import (
     EMBEDDING_ROUTES,
     GATEWAY_KEY,
     HEADER,
     assert_secret_absent,
-    auth,
     call,
     client,
     files_left,
-    logs,
-    store,
-    upload_dir,
 )
 
 ASSERTION = "eua-route-marker-91c2e4"
@@ -200,6 +197,177 @@ def test_gateway_refusal_is_relayed_with_its_code(
     )
     assert len(gateway.calls) == 1  # no retry inside rag_api
     assert files_left(upload_dir) == []
+    assert_secret_absent(response, logs, ASSERTION)
+
+
+# The gateway's exact /v1/embeddings bodies for the refusals Secure LLM has to
+# tell apart (secure-ai-provider tenant/embedding_resolver.py _refusal_error and
+# tenant/dashboard_resolver.py end_user_refusal_error, branch v2). The gateway
+# lowercases the dashboard's EMBEDDING_NOT_ENABLED / EMBEDDING_MODEL_MISMATCH.
+DOCUMENT_SEARCH_REFUSALS = [
+    pytest.param(
+        403,
+        {
+            "error": {
+                "message": "Document search isn't enabled for this organization.",
+                "type": "permission_error",
+                "param": None,
+                "code": "embedding_not_enabled",
+            }
+        },
+        "embedding_not_enabled",
+        "permission_error",
+        id="403-embedding-not-enabled",
+    ),
+    pytest.param(
+        401,
+        {
+            "error": {
+                "message": "End-user identity could not be verified",
+                "type": "authentication_error",
+                "param": None,
+                "code": "end_user_assertion_invalid",
+            }
+        },
+        "end_user_assertion_invalid",
+        "authentication_error",
+        id="401-assertion-invalid",
+    ),
+    pytest.param(
+        400,
+        {
+            "error": {
+                "message": "The organization's embedding model is cohere/embed-v4.",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "embedding_model_mismatch",
+                "expected_model": "cohere/embed-v4",
+            }
+        },
+        "embedding_model_mismatch",
+        "invalid_request_error",
+        id="400-model-mismatch",
+    ),
+]
+
+
+@pytest.mark.parametrize("route", EMBEDDING_ROUTES)
+@pytest.mark.parametrize("status_code, body, code, error_type", DOCUMENT_SEARCH_REFUSALS)
+def test_document_search_refusal_keeps_status_and_gateway_code(
+    route, status_code, body, code, error_type, auth, upload_dir, gateway, store, logs
+):
+    gateway.script.append(httpx.Response(status_code, json=body))
+
+    response = call(route, auth, upload_dir, [(HEADER, ASSERTION)])
+
+    # Same status as the gateway, not a 502 "gateway unreachable".
+    assert response.status_code == status_code, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == code
+    assert detail["type"] == error_type
+    assert isinstance(detail["message"], str) and detail["message"]
+    # rag_api's own words; Secure LLM maps detail.code to user-facing text.
+    assert body["error"]["message"] not in response.text
+    assert len(gateway.calls) == 1
+    assert store.added == []
+    assert files_left(upload_dir) == []
+    assert_secret_absent(response, logs, ASSERTION)
+
+
+@pytest.mark.parametrize("route", ["/query", "/query_multiple"])
+def test_stored_model_mismatch_is_a_409_with_its_code(
+    route, auth, upload_dir, gateway, store, logs, monkeypatch
+):
+    from app.services.vector_store.async_pg_vector import AsyncPgVector
+
+    async def indexed_with_another_model(self, ids, owners=None, executor=None):
+        return [
+            Document(
+                page_content="Test content",
+                metadata={
+                    "file_id": file_id,
+                    "provider": "cohere",
+                    "model": "embed-v3",
+                    "dimensions": 3,
+                    "normalization_version": "none-v1",
+                },
+            )
+            for file_id in ids
+        ]
+
+    monkeypatch.setattr(AsyncPgVector, "get_documents_by_ids", indexed_with_another_model)
+
+    response = call(route, auth, upload_dir, [(HEADER, ASSERTION)])
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "embedding_model_mismatch"
+    assert gateway.calls == []  # refused before paying for an embedding
+    assert_secret_absent(response, logs, ASSERTION)
+
+
+# --- R5: gateway bodies and validation errors never leak the assertion -------
+
+
+@pytest.mark.parametrize("route", ["/query", "/embed"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(
+            lambda: httpx.Response(
+                401,
+                json={
+                    "error": {
+                        "message": f"rejected {HEADER}: {ASSERTION}",
+                        "type": "authentication_error",
+                        "param": HEADER,
+                        "code": "end_user_assertion_invalid",
+                    }
+                },
+            ),
+            id="json-body-echoes-assertion",
+        ),
+        pytest.param(
+            lambda: httpx.Response(500, text=f"upstream trace with {ASSERTION}"),
+            id="text-body-echoes-assertion",
+        ),
+        pytest.param(
+            lambda: httpx.Response(403, text=f"<html>{ASSERTION}</html>"),
+            id="html-403-echoes-assertion",
+        ),
+    ],
+)
+def test_gateway_body_echoing_the_assertion_never_reaches_response_or_logs(
+    route, answer, auth, upload_dir, gateway, store, logs
+):
+    gateway.script.append(answer())
+
+    response = call(route, auth, upload_dir, [(HEADER, ASSERTION)])
+
+    assert response.status_code in (401, 403, 502), response.text
+    assert_secret_absent(response, logs, ASSERTION)
+
+
+@pytest.mark.parametrize(
+    "path, kwargs",
+    [
+        pytest.param("/query", {"json": {"file_id": "testid1"}}, id="query-missing-fields"),
+        pytest.param(
+            "/embed",
+            {"files": {"file": ("doc.txt", b"hi", "text/plain")}, "data": {}},
+            id="embed-missing-fields",
+        ),
+        pytest.param(
+            "/local/embed", {"json": {"filename": "x.txt"}}, id="local-embed-missing-fields"
+        ),
+    ],
+)
+def test_validation_error_with_assertion_never_echoes_it(
+    path, kwargs, auth, gateway, store, logs
+):
+    response = client.post(path, headers=[*auth, (HEADER, ASSERTION)], **kwargs)
+
+    assert response.status_code == 422, response.text
+    assert gateway.calls == []
     assert_secret_absent(response, logs, ASSERTION)
 
 
